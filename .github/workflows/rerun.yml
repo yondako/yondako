@@ -9,12 +9,17 @@ on:
         required: true
 jobs:
   rerun:
+    permissions:
+      actions: write
+      checks: read
     runs-on: ubuntu-latest
     steps:
       - name: rerun ${{ inputs.run_id }}
         env:
           GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ secrets.GH_TOKEN_GHA_RERUN }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
         run: |
-          gh run watch ${{ inputs.run_id }} > /dev/null 2>&1
-          gh run rerun ${{ inputs.run_id }} --failed
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || exit 1
+          gh run watch "$RUN_ID" > /dev/null
+          gh run rerun "$RUN_ID" --failed
