@@ -12,6 +12,8 @@ on:
 
 jobs:
   storybook-test:
+    permissions:
+      contents: read
     timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
@@ -34,10 +36,15 @@ jobs:
   # https://blog.logto.io/ja/automatic-github-workflow-rerun
   rerun-on-failure:
     needs: storybook-test
-    if: failure() && fromJSON(github.run_attempt) < 3
+    if: >-
+      failure() && fromJSON(github.run_attempt) < 3 &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.actor != 'dependabot[bot]'
+    permissions:
+      actions: write
     runs-on: ubuntu-latest
     steps:
       - env:
           GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ secrets.GH_TOKEN_GHA_RERUN }}
+          GH_TOKEN: ${{ github.token }}
         run: gh workflow run rerun.yml -F run_id=${{ github.run_id }}
