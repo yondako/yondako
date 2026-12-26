@@ -76,7 +76,7 @@ async function checkAndUpdateBook(
     return bookId;
   }
 
-  await updateBooksMissingNdlBibId(dbInstance, isbn, resultBook);
+  await updateBooksMissingNdlBibId(dbInstance, isbn, resultBook, bookId);
 
   console.log(`Updated book: ${resultBook.title}`);
   return null;
