@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { DrizzleQueryError } from "drizzle-orm/errors";
 import * as statusQueries from "@/db/queries/status";
 
 const db = {} as D1Database;
@@ -6,7 +7,10 @@ const requestHeaders = new Headers();
 const getSession = mock(async (): Promise<{ user: { id: string } } | null> => ({ user: { id: "current-user" } }));
 
 mock.module("@opennextjs/cloudflare", () => ({ getCloudflareContext: () => ({ env: { DB: db } }) }));
-mock.module("next/headers", () => ({ headers: async () => requestHeaders }));
+mock.module("next/headers", () => ({
+  headers: async () => requestHeaders,
+  cookies: async () => ({ set: () => {}, get: () => undefined }),
+}));
 mock.module("@/lib/auth", () => ({ getAuth: () => ({ api: { getSession } }) }));
 
 let getLibraryBooks: typeof import("./getLibraryBooks").getLibraryBooks;
@@ -62,5 +66,28 @@ describe("getLibraryBooks", () => {
   ])("不正な入力 %j ではDBを検索しない", async (input) => {
     expect(await getLibraryBooks(input as typeof options)).toEqual({ error: "検索条件が不正です" });
     expect(search).not.toHaveBeenCalled();
+  });
+
+  test("検索処理で例外が発生してもログに検索キーワードやSQLパラメータを出さない", async () => {
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+    search.mockRejectedValueOnce(
+      new DrizzleQueryError(
+        'select * from "readingStatuses" where "userId" = ? and "title" like ?',
+        ["current-user", "%ねこ%"],
+        new Error("D1_ERROR: SQLITE_BUSY"),
+      ),
+    );
+
+    try {
+      expect(await getLibraryBooks(options)).toEqual({ error: "書籍の取得に失敗しました" });
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const logged = JSON.stringify(errorSpy.mock.calls[0]);
+      expect(logged).toContain("[getLibraryBooks]");
+      expect(logged).toContain("DrizzleQueryError");
+      expect(logged).not.toContain("ねこ");
+      expect(logged).not.toContain("current-user");
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

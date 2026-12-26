@@ -32,8 +32,8 @@ export async function fetchThumbnailUrl(
   });
 
   if (!res.ok) {
-    const errorText = await res.text();
-    console.error(`Rakuten API error response: ${errorText}`);
+    await res.body?.cancel();
+    console.error("[Rakuten] Books API request failed:", { status: res.status });
     throw new Error(`Rakuten API error: ${res.status}`);
   }
 

@@ -1,5 +1,6 @@
 import { number, object, parse } from "valibot";
 import { site } from "@/constants/site";
+import { formatErrorForLog } from "./logError";
 
 export const latestTimestampSchema = object({
   timestamp: number(),
@@ -28,7 +29,7 @@ export async function checkLatestNews(
 
     return parse(latestTimestampSchema, json).timestamp;
   } catch (e) {
-    console.error("最新のお知らせの確認に失敗", e);
+    console.error("[checkLatestNews] 最新のお知らせの確認に失敗:", formatErrorForLog(e));
     return 0;
   }
 }

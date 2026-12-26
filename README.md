@@ -76,8 +76,6 @@ bun install
 | `API_SECRET_KEY` | 内部API用シークレットキー | ✓ |
 | `FORM_CONTACT_URL` | お問い合わせフォームのURL | |
 | `FORM_BUG_REPORT_URL` | バグ報告フォームのURL（`{{userId}}`がユーザーIDに置換される） | |
-| `NEXT_PUBLIC_UMAMI_SCRIPT_URL` | umamiのスクリプトURL | |
-| `NEXT_PUBLIC_UMAMI_WEBSITE_ID` | umamiのWebsite ID | |
 | `SLACK_WEBHOOK_URL` | Slack通知用Webhook URL | |
 
 ### DBのセットアップ
