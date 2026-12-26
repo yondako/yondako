@@ -9,7 +9,6 @@ import { LibraryRevalidationProvider } from "@/contexts/LibraryRevalidationConte
 import { ModalStateProvider } from "@/contexts/ModalStateContext";
 import { LINESeedJP } from "@/lib/font";
 import { getIsDesktop } from "@/lib/getIsDesktop";
-import UmamiScript from "./_components/UmamiScript";
 
 export const metadata: Metadata = {
   description: site.description.long,
@@ -34,7 +33,6 @@ export default async function RootLayout({ children }: Readonly<PropsWithChildre
       <body
         className={twMerge("bg-primary-background text-primary-foreground", LINESeedJP.className, LINESeedJP.variable)}
       >
-        <UmamiScript />
         <DeviceProvider isDesktop={isDesktop}>
           <ModalStateProvider>
             <LibraryRevalidationProvider>{children}</LibraryRevalidationProvider>

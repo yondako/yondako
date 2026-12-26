@@ -39,6 +39,7 @@ const config: StorybookConfig = {
     config.resolve.alias = {
       ...config.resolve.alias,
       "better-auth$": path.resolve(__dirname, "./mocks/better-auth.ts"),
+      "better-auth/next-js": path.resolve(__dirname, "./mocks/better-auth.ts"),
       "better-auth/react": path.resolve(__dirname, "./mocks/better-auth.ts"),
       "@opennextjs/cloudflare": path.resolve(__dirname, "./mocks/opennextjs-cloudflare.ts"),
     };

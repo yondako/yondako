@@ -5,6 +5,7 @@ import { headers } from "next/headers";
 import { minValue, number, object, optional, pipe, safeInteger, safeParse, string } from "valibot";
 import { type SearchBooksFromLibraryOptions, searchBooksFromLibrary } from "@/db/queries/status";
 import { getAuth } from "@/lib/auth";
+import { formatErrorForLog } from "@/lib/logError";
 import type { BookType } from "@/types/book";
 import { orderSchema } from "@/types/order";
 import { libraryStatusSchema } from "@/types/readingStatus";
@@ -63,7 +64,7 @@ export async function getLibraryBooks(
 
     return result;
   } catch (error) {
-    console.error("Failed to fetch library books:", error);
+    console.error("[getLibraryBooks] Failed to fetch library books:", formatErrorForLog(error));
 
     return {
       error: "書籍の取得に失敗しました",

@@ -4,6 +4,7 @@ import type { NDC } from "@/types/ndc";
 import type { SearchType } from "@/types/search";
 import { filterSensitiveBooks } from "../filterSensitiveBooks";
 import { isSameIsbn } from "../isbn";
+import { formatErrorForLog } from "../logError";
 import { parseOpenSearchXml } from "./parse";
 import { sortBooksByKeyword } from "./sort";
 
@@ -136,7 +137,7 @@ export async function searchBooksFromNDL(
       books,
     };
   } catch (e) {
-    console.error("[NDL]", e);
+    console.error("[NDL] Failed to search books:", formatErrorForLog(e));
   }
 }
 

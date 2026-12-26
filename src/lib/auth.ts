@@ -1,6 +1,26 @@
 import { betterAuth } from "better-auth";
+import { nextCookies } from "better-auth/next-js";
 import { Kysely } from "kysely";
 import { D1Dialect } from "kysely-d1";
+import { formatErrorForLog, sanitizeLogMessage } from "./logError";
+
+const clearedAccountTokens = {
+  accessToken: null,
+  refreshToken: null,
+  idToken: null,
+  accessTokenExpiresAt: null,
+  refreshTokenExpiresAt: null,
+} as const;
+
+const clearedUserProfile = {
+  name: "",
+  image: null,
+} as const;
+
+const clearedSessionClientMetadata = {
+  ipAddress: null,
+  userAgent: null,
+} as const;
 
 export const getAuth = (dbInstance: D1Database) => {
   const dbConnection = new D1Dialect({ database: dbInstance });
@@ -25,11 +45,23 @@ export const getAuth = (dbInstance: D1Database) => {
       db,
       type: "sqlite",
     },
+    logger: {
+      log(level, message, ...args) {
+        const safeMessage = `[BetterAuth] ${sanitizeLogMessage(message)}`;
+        const safeArgs = args.map((arg) => formatErrorForLog(arg));
+
+        if (level === "error") {
+          console.error(safeMessage, ...safeArgs);
+        } else if (level === "warn") {
+          console.warn(safeMessage, ...safeArgs);
+        } else {
+          console.log(safeMessage, ...safeArgs);
+        }
+      },
+    },
     session: {
-      // @see https://better-auth.com/docs/guides/optimizing-for-performance
       cookieCache: {
-        enabled: true,
-        maxAge: 5 * 60,
+        enabled: false,
       },
     },
     socialProviders: {
@@ -40,7 +72,68 @@ export const getAuth = (dbInstance: D1Database) => {
       google: {
         clientId: process.env.AUTH_GOOGLE_ID || "",
         clientSecret: process.env.AUTH_GOOGLE_SECRET || "",
+        disableDefaultScope: true,
+        scope: ["openid", "email"],
+        includeGrantedScopes: false,
       },
     },
+    databaseHooks: {
+      user: {
+        create: {
+          before: async (user) => ({
+            data: {
+              ...user,
+              ...clearedUserProfile,
+            },
+          }),
+        },
+        update: {
+          before: async (user) => ({
+            data: {
+              ...user,
+              ...clearedUserProfile,
+            },
+          }),
+        },
+      },
+      session: {
+        create: {
+          before: async (session) => ({
+            data: {
+              ...session,
+              ...clearedSessionClientMetadata,
+            },
+          }),
+        },
+        update: {
+          before: async (session) => ({
+            data: {
+              ...session,
+              ...clearedSessionClientMetadata,
+            },
+          }),
+        },
+      },
+      account: {
+        create: {
+          before: async (account) => ({
+            data: {
+              ...account,
+              ...clearedAccountTokens,
+            },
+          }),
+        },
+        update: {
+          before: async (account) => ({
+            data: {
+              ...account,
+              ...clearedAccountTokens,
+            },
+          }),
+        },
+      },
+    },
+    // 退会時のサーバー側Cookie破棄およびセッション有効期限の延長反映のため nextCookies() を最後に配置する
+    plugins: [nextCookies()],
   });
 };

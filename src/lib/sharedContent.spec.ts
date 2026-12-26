@@ -61,9 +61,16 @@ describe("fetchSiteTitle", () => {
   });
 
   test("フェッチ中にエラーが発生した場合はnullを返す", async () => {
-    spyOn(global, "fetch").mockRejectedValue(new Error("fetch error"));
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+    spyOn(global, "fetch").mockRejectedValue(new TypeError("fetch error https://example.com/?q=秘密の検索語"));
 
-    const title = await fetchSiteTitle("https://example.com");
+    const title = await fetchSiteTitle("https://example.com/books?q=秘密の検索語");
     expect(title).toBeNull();
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(errorSpy.mock.calls[0]);
+    expect(logged).toContain("[fetchSiteTitle]");
+    expect(logged).toContain("TypeError");
+    expect(logged).not.toContain("秘密の検索語");
+    expect(logged).not.toContain("example.com");
   });
 });

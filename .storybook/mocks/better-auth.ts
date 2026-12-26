@@ -1,5 +1,6 @@
 // Storybook 用の空モック
 export const betterAuth = () => ({});
+export const nextCookies = () => ({ id: "next-cookies" });
 
 // better-auth/react 用のモック
 export const createAuthClient = () => ({
