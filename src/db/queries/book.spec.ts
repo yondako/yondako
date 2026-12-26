@@ -3,9 +3,11 @@ import { eq } from "drizzle-orm";
 import { createDummyBookDetail } from "@/_mocks/book";
 import { createTestDB } from "@/_mocks/db";
 import { MAX_UPDATE_CHECK_COUNT } from "@/constants/db";
-import { authors, bookAuthors, bookPublishers, books, publishers } from "../schema/book";
+import { authors, bookAuthors, bookPublishers, books, publishers, readingStatuses } from "../schema/book";
+import { user } from "../schema/user";
 import {
   createBook,
+  createBookWithReadingStatus,
   fetchBook,
   fetchSimpleBooksByIds,
   getBooksPossiblyNewReleases,
@@ -166,21 +168,22 @@ describe("createBook", () => {
     expect(await db.select().from(publishers).all()).toHaveLength(2);
   });
 
-  test.each([{ names: undefined }, { names: [] }])("著者・出版社が $names の場合は登録をスキップする", async ({
-    names,
-  }) => {
-    await createBook(dummyD1, {
-      ...createDummyBookDetail("100"),
-      authors: names?.slice(),
-      publishers: names?.slice(),
-    });
+  test.each([{ names: undefined }, { names: [] }])(
+    "著者・出版社が $names の場合は登録をスキップする",
+    async ({ names }) => {
+      await createBook(dummyD1, {
+        ...createDummyBookDetail("100"),
+        authors: names?.slice(),
+        publishers: names?.slice(),
+      });
 
-    const result = await fetchBook(dummyD1, { ndlBibId: "100" });
-    expect(result?.authors).toBeUndefined();
-    expect(result?.publishers).toBeUndefined();
-    expect(await db.select().from(authors).all()).toHaveLength(0);
-    expect(await db.select().from(publishers).all()).toHaveLength(0);
-  });
+      const result = await fetchBook(dummyD1, { ndlBibId: "100" });
+      expect(result?.authors).toBeUndefined();
+      expect(result?.publishers).toBeUndefined();
+      expect(await db.select().from(authors).all()).toHaveLength(0);
+      expect(await db.select().from(publishers).all()).toHaveLength(0);
+    },
+  );
 
   test("書籍・著者・出版社が登録される", async () => {
     const detail = {
@@ -230,9 +233,178 @@ describe("createBook", () => {
 
     expect(send).not.toHaveBeenCalled();
   });
+
+  test("1回のdb.batch()で書籍・著者・出版社を原子的に登録する", async () => {
+    const batchSpy = spyOn(db, "batch");
+    const detail = {
+      ...createDummyBookDetail("105"),
+      authors: ["著者A", "著者B"],
+      publishers: ["出版社A"],
+    };
+
+    const created = await createBook(dummyD1, detail);
+
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    const fetched = await fetchBook(dummyD1, { ndlBibId: "105" });
+    expect(fetched?.id).toBe(created.id);
+    expect(fetched?.authors).toEqual(["著者A", "著者B"]);
+    expect(fetched?.publishers).toEqual(["出版社A"]);
+  });
+
+  test("同時に同じNDL書誌IDの書籍が登録された場合は既存の書籍を返しQueueを重複送信しない", async () => {
+    const detail = createDummyBookDetail("106");
+    const first = await createBook(dummyD1, detail);
+
+    const send = mock();
+    const second = await createBook(dummyD1, detail, {
+      thumbnailQueue: { send } as unknown as Queue<ThumbnailJobMessage>,
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(await db.select().from(books).all()).toHaveLength(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe("createBookWithReadingStatus", () => {
+  test.each([50, 51, 101])(
+    "著者・出版社が %i 件でも1回のdb.batch()かつ各SQLを100パラメータ以内で書籍と初回ステータスを登録する",
+    async (count) => {
+      await db.insert(user).values({ id: "user-batch", email: "batch@example.com" });
+      const detail = {
+        ...createDummyBookDetail("301"),
+        authors: Array.from({ length: count }, (_, i) => `著者${i}`),
+        publishers: Array.from({ length: count }, (_, i) => `出版社${i}`),
+      };
+
+      const batchSpy = spyOn(db, "batch");
+      const prepareSpy = spyOn(db.$client, "prepare");
+      const send = mock();
+      try {
+        const result = await createBookWithReadingStatus(dummyD1, detail, "user-batch", "want_read", {
+          thumbnailQueue: { send } as unknown as Queue<ThumbnailJobMessage>,
+        });
+
+        expect(batchSpy).toHaveBeenCalledTimes(1);
+        expect(result.readingStatus).toBe("want_read");
+        expect(send).toHaveBeenCalledTimes(1);
+
+        for (const res of prepareSpy.mock.results) {
+          if (res.type !== "return") {
+            throw new Error("SQLの準備に失敗しました");
+          }
+          expect(res.value.paramsCount).toBeLessThanOrEqual(100);
+        }
+      } finally {
+        prepareSpy.mockRestore();
+        batchSpy.mockRestore();
+      }
+
+      const statusRows = await db.select().from(readingStatuses).all();
+      expect(statusRows).toHaveLength(1);
+      expect(statusRows[0]?.status).toBe("want_read");
+    },
+  );
+
+  test("バッチ途中のFK制約違反で失敗した場合はbooksやauthorsを含めて全体がロールバックされQueueも送られない", async () => {
+    // 存在しないuserIdを指定してバッチ末尾のreadingStatuses INSERTでFKエラーを起こす
+    const detail = {
+      ...createDummyBookDetail("302"),
+      authors: ["ロールバック確認著者"],
+      publishers: ["ロールバック確認出版社"],
+    };
+    const send = mock();
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await expect(
+        createBookWithReadingStatus(dummyD1, detail, "non-existent-user-secret", "reading", {
+          thumbnailQueue: { send } as unknown as Queue<ThumbnailJobMessage>,
+        }),
+      ).rejects.toThrow("[DB][createBookWithReadingStatus]");
+
+      // 原子的にロールバックされるため半端なbooks/authors/publishers行が残らない
+      expect(await db.select().from(books).all()).toHaveLength(0);
+      expect(await db.select().from(authors).all()).toHaveLength(0);
+      expect(await db.select().from(publishers).all()).toHaveLength(0);
+      expect(await db.select().from(readingStatuses).all()).toHaveLength(0);
+      expect(send).not.toHaveBeenCalled();
+
+      // エラーログに処理名とエラー種別が残り、SQLの値（userIdやタイトル）が漏れないこと
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const loggedMessage = String(errorSpy.mock.calls[0]?.[0]);
+      expect(loggedMessage).toContain("[DB][createBookWithReadingStatus]");
+      expect(loggedMessage).toContain("FOREIGN KEY constraint failed");
+      expect(loggedMessage).not.toContain("non-existent-user-secret");
+      expect(loggedMessage).not.toContain(detail.title);
+      expect(loggedMessage).not.toContain("ロールバック確認著者");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  test("同時に同じNDL書誌IDの書籍が登録された場合も既存書籍へ読書ステータスを記録して成功する", async () => {
+    await db.insert(user).values([
+      { id: "user-race-1", email: "r1@example.com" },
+      { id: "user-race-2", email: "r2@example.com" },
+    ]);
+    const detail = createDummyBookDetail("303");
+
+    // 先行リクエストが書籍＋ステータスを登録済みになった直後に後続リクエストが走った競合状態を再現
+    const first = await createBookWithReadingStatus(dummyD1, detail, "user-race-1", "want_read");
+    const send = mock();
+    const second = await createBookWithReadingStatus(dummyD1, detail, "user-race-2", "reading", {
+      thumbnailQueue: { send } as unknown as Queue<ThumbnailJobMessage>,
+    });
+
+    expect(second.book.id).toBe(first.book.id);
+    expect(second.readingStatus).toBe("reading");
+    expect(await db.select().from(books).all()).toHaveLength(1);
+    expect(await db.select().from(readingStatuses).all()).toHaveLength(2);
+    expect(send).not.toHaveBeenCalled();
+  });
 });
 
 describe("incrementBooksUpdateCheckCount", () => {
+  test("空配列の場合はDBへのUPDATEクエリを発行しない", async () => {
+    await createBook(dummyD1, createDummyBookDetail("100"));
+
+    const prepareSpy = spyOn(db.$client, "prepare");
+    try {
+      await incrementBooksUpdateCheckCount(dummyD1, []);
+      expect(prepareSpy).not.toHaveBeenCalled();
+    } finally {
+      prepareSpy.mockRestore();
+    }
+  });
+
+  test("100件を超えるID配列でも1文あたり100パラメータ以内に分割して全件加算する", async () => {
+    const createdBooks = await Promise.all(
+      Array.from({ length: 105 }, (_, i) => createBook(dummyD1, createDummyBookDetail(`inc-${i}`))),
+    );
+
+    const prepareSpy = spyOn(db.$client, "prepare");
+    try {
+      await incrementBooksUpdateCheckCount(
+        dummyD1,
+        createdBooks.map((b) => b.id),
+      );
+
+      expect(prepareSpy).toHaveBeenCalledTimes(2);
+      for (const res of prepareSpy.mock.results) {
+        if (res.type !== "return") {
+          throw new Error("SQLの準備に失敗しました");
+        }
+        expect(res.value.paramsCount).toBeLessThanOrEqual(100);
+      }
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    const rows = await db.select().from(books).all();
+    expect(rows.every((r) => r.updateCheckCount === 1)).toBe(true);
+  });
+
   test("指定した書籍のみカウントが加算される", async () => {
     const book1 = await createBook(dummyD1, createDummyBookDetail("100"));
     const book2 = await createBook(dummyD1, createDummyBookDetail("200"));
@@ -284,10 +456,73 @@ describe("updateBooksMissingNdlBibId", () => {
 
     expect(bookAuthorRows).toHaveLength(1);
   });
+
+  test("既に著者・出版社が登録済みの新刊を更新しても重複登録されず、最新の著者・出版社に置き換わる", async () => {
+    const isbn = "9784040005017";
+    const newRelease = await createBook(dummyD1, {
+      ...createDummyBookDetail("501"),
+      ndlBibId: undefined,
+      isbn,
+      thumbnailUrl: "https://example.com/existing-thumb.jpg",
+      authors: ["既存著者A", "旧表記著者"],
+      publishers: ["既存出版社A"],
+    });
+
+    await updateBooksMissingNdlBibId(
+      dummyD1,
+      isbn,
+      {
+        ...createDummyBookDetail("501"),
+        isbn,
+        authors: ["既存著者A", "新規著者B", "既存著者A"],
+        publishers: ["既存出版社A"],
+      },
+      newRelease.id,
+    );
+
+    const updated = await fetchBook(dummyD1, { ndlBibId: "501" });
+    expect(updated?.authors).toEqual(["既存著者A", "新規著者B"]);
+    expect(updated?.publishers).toEqual(["既存出版社A"]);
+    expect(updated?.thumbnailUrl).toBe("https://example.com/existing-thumb.jpg");
+  });
+
+  test.each([
+    { emptyAuthors: undefined, emptyPublishers: undefined },
+    { emptyAuthors: [] as string[], emptyPublishers: [] as string[] },
+  ])(
+    "取得結果に著者・出版社が無い場合（$emptyAuthors）は既存の著者・出版社情報を失わない",
+    async ({ emptyAuthors, emptyPublishers }) => {
+      const isbn = "9784040005024";
+      const newRelease = await createBook(dummyD1, {
+        ...createDummyBookDetail("502"),
+        ndlBibId: undefined,
+        isbn,
+        authors: ["失われない著者"],
+        publishers: ["失われない出版社"],
+      });
+
+      await updateBooksMissingNdlBibId(
+        dummyD1,
+        isbn,
+        {
+          ...createDummyBookDetail("502"),
+          isbn,
+          authors: emptyAuthors,
+          publishers: emptyPublishers,
+        },
+        newRelease.id,
+      );
+
+      const updated = await fetchBook(dummyD1, { ndlBibId: "502" });
+      expect(updated?.ndlBibId).toBe("502");
+      expect(updated?.authors).toEqual(["失われない著者"]);
+      expect(updated?.publishers).toEqual(["失われない出版社"]);
+    },
+  );
 });
 
 describe("getBooksPossiblyNewReleases", () => {
-  test("NDL書誌IDなし・ISBNあり・更新確認がしきい値未満の書籍のみ返す", async () => {
+  test("NDL書誌IDなし・ISBNあり・更新確認がしきい値未満の書籍のidのみ返す", async () => {
     const base = { link: "https://example.com", isbn: "978-4-04-000600-0" };
 
     const included1 = await db
@@ -312,8 +547,19 @@ describe("getBooksPossiblyNewReleases", () => {
     // ISBNのない書籍は除外される
     await db.insert(books).values({ title: "ISBNなし", link: "https://example.com" });
 
-    const result = await getBooksPossiblyNewReleases(dummyD1);
+    const prepareSpy = spyOn(db.$client, "prepare");
+    let result: Awaited<ReturnType<typeof getBooksPossiblyNewReleases>>;
+    try {
+      result = await getBooksPossiblyNewReleases(dummyD1);
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+      expect(prepareSpy.mock.calls[0]?.[0]).toMatch(/^select "id" from "books"/i);
+    } finally {
+      prepareSpy.mockRestore();
+    }
 
     expect(result.map(({ id }) => id).sort()).toEqual([included1.id, included2.id].sort());
+    for (const row of result) {
+      expect(Object.keys(row)).toEqual(["id"]);
+    }
   });
 });

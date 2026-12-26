@@ -2,7 +2,7 @@
 
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { headers } from "next/headers";
-import { createBook, fetchBook } from "@/db/queries/book";
+import { createBookWithReadingStatus, fetchBook } from "@/db/queries/book";
 import { upsertReadingStatus } from "@/db/queries/status";
 import { getAuth } from "@/lib/auth";
 import { findBookByIsbn, searchBooksFromNDL } from "@/lib/ndl";
@@ -16,7 +16,6 @@ type UpdateReadingStatusResult = {
 
 /**
  * 読書ステータスを更新
- * @param dbInstance D1のインスタンス
  * @param bookIdentifiers 書籍識別子
  * @param status 読書ステータス
  * @returns 更新結果
@@ -32,16 +31,16 @@ export async function updateReadingStatus(
     headers: await headers(),
   });
 
-  if (!session || !session.user?.id) {
+  if (!session?.user?.id) {
     return {
       error: "この操作にはログインが必要です",
     };
   }
 
-  // Dbに登録されているか確認
+  // DBに登録されているか確認
   let bookDetail = await fetchBook(env.DB, bookIdentifiers);
 
-  // DBに無い場合登録する
+  // DBに無い場合、外部（NDL）から書誌データを取得する
   if (!bookDetail) {
     let book: BookDetailWithoutId | undefined;
 
@@ -71,12 +70,37 @@ export async function updateReadingStatus(
       };
     }
 
-    bookDetail = await createBook(env.DB, book, {
-      thumbnailQueue: env.THUMBNAIL_QUEUE,
-    });
+    // ISBNのみで検索された場合、取得したNDL書誌IDで既にDB登録済みか再確認する
+    if (!bookIdentifiers.ndlBibId && book.ndlBibId) {
+      bookDetail = await fetchBook(env.DB, { ndlBibId: book.ndlBibId });
+    }
+
+    if (!bookDetail) {
+      // 未登録の書籍に対する登録解除（"none"）ではbooksに新しい行を作らずそのまま返す
+      if (status === "none") {
+        return {
+          book: {
+            detail: book,
+            readingStatus: "none",
+          },
+        };
+      }
+
+      // 初回登録は書籍・著者・出版社・読書ステータスを1回のdb.batch()で原子的に書き込む
+      const created = await createBookWithReadingStatus(env.DB, book, session.user.id, status, {
+        thumbnailQueue: env.THUMBNAIL_QUEUE,
+      });
+
+      return {
+        book: {
+          detail: created.book,
+          readingStatus: created.readingStatus,
+        },
+      };
+    }
   }
 
-  // 読書ステータスの変更をDBに反映
+  // 既存書籍の読書ステータス変更（"none"時はDELETE）をDBに反映
   const resultReadingStatus = await upsertReadingStatus(env.DB, session.user.id, bookDetail.id, status);
 
   return {
