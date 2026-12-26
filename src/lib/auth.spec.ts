@@ -711,7 +711,7 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     }
   });
 
-  test("BetterAuth内部ロガー経由でもクエリ文字列付きURLやSQLパラメータ値を出力しない", async () => {
+  test("BetterAuth内部ロガー経由でもクエリ文字列付きURLやSQLパラメータ値を出力せず、Errorやundefinedの第1引数でも例外を出さない", async () => {
     const { d1 } = createInMemoryD1();
     const auth = getAuth(d1);
     const ctx = await auth.$context;
@@ -723,10 +723,23 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
       new Error('Failed query: select * from user where email = ?\nparams: ["secret@example.test"]'),
     );
 
-    expect(errorSpy).toHaveBeenCalledTimes(1);
-    const logged = JSON.stringify(errorSpy.mock.calls[0]);
-    expect(logged).toContain("[BetterAuth]");
-    expect(logged).not.toContain("秘密の検索語");
-    expect(logged).not.toContain("secret@example.test");
+    const rawLoggerError = ctx.logger.error as (...params: unknown[]) => void;
+    expect(() =>
+      rawLoggerError(new TypeError("Session fetch failed: https://yondako.example.test/search?q=秘密2")),
+    ).not.toThrow();
+    expect(() => rawLoggerError(undefined)).not.toThrow();
+
+    expect(errorSpy).toHaveBeenCalledTimes(3);
+    const firstCall = JSON.stringify(errorSpy.mock.calls[0]);
+    expect(firstCall).toContain("[BetterAuth]");
+    expect(firstCall).not.toContain("秘密の検索語");
+    expect(firstCall).not.toContain("secret@example.test");
+
+    const secondCall = JSON.stringify(errorSpy.mock.calls[1]);
+    expect(secondCall).toContain("TypeError");
+    expect(secondCall).not.toContain("秘密2");
+
+    const thirdCall = JSON.stringify(errorSpy.mock.calls[2]);
+    expect(thirdCall).toContain("undefined");
   });
 });

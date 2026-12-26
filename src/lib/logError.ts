@@ -99,9 +99,14 @@ export function formatErrorForLog(error: unknown): ErrorLogSummary {
 }
 
 /**
- * ログ文字列内のURLからクエリ文字列・フラグメント・認証情報を除去する
+ * ログメッセージ内のURLからクエリ文字列・フラグメント・認証情報やSQLパラメータを除去する。
+ * Error オブジェクトや undefined など文字列以外が渡された場合も例外を出さず、値を漏らさずにエラー種別のみを文字列化する。
  */
-export function sanitizeLogMessage(message: string): string {
+export function sanitizeLogMessage(message: unknown): string {
+  if (typeof message !== "string") {
+    return JSON.stringify(formatErrorForLog(message));
+  }
+
   return message
     .replace(URL_IN_TEXT_REGEX, (rawUrl) => {
       try {

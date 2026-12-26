@@ -83,4 +83,36 @@ describe("sanitizeLogMessage", () => {
     expect(sanitized).not.toContain("user-secret-id");
     expect(sanitized).toContain("params: [REDACTED]");
   });
+
+  test("通常の文字列はそのまま返す", () => {
+    expect(sanitizeLogMessage("Failed to validate session")).toBe("Failed to validate session");
+  });
+
+  test("Errorオブジェクトが渡された場合もTypeErrorを出さず、機微値を漏らさずにエラー種別を残す", () => {
+    const queryErr = new DrizzleQueryError(
+      'select * from "user" where "email" = ?',
+      ["secret-reader@example.test"],
+      new Error("D1_ERROR: SQLITE_BUSY"),
+    );
+    const sanitizedQueryErr = sanitizeLogMessage(queryErr);
+    expect(JSON.parse(sanitizedQueryErr)).toEqual({
+      errorType: "DrizzleQueryError",
+      code: "D1_ERROR",
+      causeType: "Error",
+    });
+    expect(sanitizedQueryErr).not.toContain("secret-reader@example.test");
+
+    const typeErr = new TypeError("Invalid URL: https://yondako.com/search?q=秘密の検索語");
+    const sanitizedTypeErr = sanitizeLogMessage(typeErr);
+    expect(JSON.parse(sanitizedTypeErr)).toEqual({
+      errorType: "TypeError",
+    });
+    expect(sanitizedTypeErr).not.toContain("秘密の検索語");
+  });
+
+  test("undefinedなど文字列以外のプリミティブが渡された場合も例外を出さず種別を残す", () => {
+    expect(JSON.parse(sanitizeLogMessage(undefined))).toEqual({
+      errorType: "undefined",
+    });
+  });
 });
