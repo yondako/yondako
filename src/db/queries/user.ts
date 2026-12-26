@@ -18,9 +18,6 @@ export async function deleteUser(dbInstance: D1Database): Promise<string | undef
 
   const session = await auth.api.getSession({
     headers: requestHeaders,
-    query: {
-      disableCookieCache: true,
-    },
   });
 
   if (!session?.user?.id) {

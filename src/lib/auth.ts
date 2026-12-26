@@ -1,4 +1,4 @@
-import { type BetterAuthPlugin, betterAuth } from "better-auth";
+import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
 import { Kysely } from "kysely";
 import { D1Dialect } from "kysely-d1";
@@ -21,29 +21,6 @@ const clearedSessionClientMetadata = {
   ipAddress: null,
   userAgent: null,
 } as const;
-
-/**
- * 旧マイグレーション等で user.name が NULL の既存行でも
- * cookieCache (userSchema: name は string 必須) の検証が落ちないよう読み出し時のみ空文字へ正規化する
- */
-const normalizeLegacyNullUserNamePlugin = {
-  id: "normalize-legacy-null-user-name",
-  schema: {
-    user: {
-      fields: {
-        name: {
-          type: "string",
-          required: false,
-          fieldName: "name",
-          sortable: true,
-          transform: {
-            output: (value: unknown) => (typeof value === "string" ? value : ""),
-          },
-        },
-      },
-    },
-  },
-} satisfies BetterAuthPlugin;
 
 export const getAuth = (dbInstance: D1Database) => {
   const dbConnection = new D1Dialect({ database: dbInstance });
@@ -83,11 +60,8 @@ export const getAuth = (dbInstance: D1Database) => {
       },
     },
     session: {
-      // @see https://better-auth.com/docs/guides/optimizing-for-performance
       cookieCache: {
-        enabled: true,
-        maxAge: 5 * 60,
-        strategy: "jwe",
+        enabled: false,
       },
     },
     socialProviders: {
@@ -159,7 +133,7 @@ export const getAuth = (dbInstance: D1Database) => {
         },
       },
     },
-    // nextCookies() は最後に配置する必要がある
-    plugins: [normalizeLegacyNullUserNamePlugin, nextCookies()],
+    // 退会時のサーバー側Cookie破棄およびセッション有効期限の延長反映のため nextCookies() を最後に配置する
+    plugins: [nextCookies()],
   });
 };

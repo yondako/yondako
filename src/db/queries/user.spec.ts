@@ -2,10 +2,13 @@ import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { betterAuth } from "better-auth";
 import { splitSetCookieHeader } from "better-auth/cookies";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { DrizzleQueryError } from "drizzle-orm/errors";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { Kysely } from "kysely";
+import { D1Dialect } from "kysely-d1";
 import { Headers as ServerHeaders, Request as ServerRequest, Response as ServerResponse } from "undici";
 import * as schema from "@/db/schema";
 
@@ -81,6 +84,50 @@ function createSqliteAndD1() {
   return { sqlite, drizzleDb, d1 };
 }
 
+async function issuePreDeploymentSessionDataCookie(
+  d1: D1Database,
+  sessionTokenCookiePair: string,
+  strategy: "compact" | "jwe",
+): Promise<string> {
+  const preDeployAuth = betterAuth({
+    baseURL: TEST_BASE_URL,
+    secret: TEST_SECRET,
+    database: {
+      db: new Kysely({ dialect: new D1Dialect({ database: d1 }) }),
+      type: "sqlite",
+    },
+    session: {
+      cookieCache: {
+        enabled: true,
+        maxAge: 5 * 60,
+        strategy,
+      },
+    },
+  });
+
+  const res = await preDeployAuth.handler(
+    createServerRequest(`${TEST_BASE_URL}/api/auth/get-session`, {
+      method: "GET",
+      headers: { cookie: sessionTokenCookiePair },
+    }),
+  );
+  expect(res.status).toBe(200);
+  const rawList =
+    typeof res.headers.getSetCookie === "function" && res.headers.getSetCookie().length > 0
+      ? res.headers.getSetCookie()
+      : splitSetCookieHeader(res.headers.get("set-cookie") ?? "");
+  let sessionData = "";
+  for (const cookieStr of rawList) {
+    const [nameValue] = cookieStr.split(";").map((s) => s.trim());
+    if (nameValue?.startsWith("__Secure-better-auth.session_data=")) {
+      sessionData = nameValue.slice("__Secure-better-auth.session_data=".length);
+    }
+  }
+  expect(sessionData).toBeTruthy();
+  return `${sessionTokenCookiePair}; __Secure-better-auth.session_data=${sessionData}`;
+}
+
+let activeSqlite: Database;
 let activeD1 = {} as D1Database;
 let activeDrizzleDb: ReturnType<typeof createSqliteAndD1>["drizzleDb"];
 let currentHeaders = new Headers();
@@ -212,6 +259,7 @@ afterAll(() => {
 
 beforeEach(() => {
   const env = createSqliteAndD1();
+  activeSqlite = env.sqlite;
   activeD1 = env.d1;
   activeDrizzleDb = env.drizzleDb;
   currentHeaders = new Headers();
@@ -300,14 +348,51 @@ async function loginTestUser(d1: D1Database) {
   return { auth, cookies, cookieHeader };
 }
 
-describe("deleteUser / goodbyeUser", () => {
-  test("退会時にキャッシュを使わずDBセッションを検証し、ユーザーと関連行を削除してサーバー側でもセッションCookieを破棄する", async () => {
-    const { auth, cookies, cookieHeader } = await loginTestUser(activeD1);
-    const beforeDeleteCookieHeader = cookieHeader();
-    const sessionBefore = await auth.api.getSession({ headers: new Headers({ cookie: beforeDeleteCookieHeader }) });
+async function assertAllProtectedPathsRejected(
+  auth: ReturnType<typeof realGetAuth>,
+  replayedCookieHeader: string,
+): Promise<void> {
+  // 1. 通常の getSession (disableCookieCache 指定なし) が拒否される
+  expect(await auth.api.getSession({ headers: new Headers({ cookie: replayedCookieHeader }) })).toBeNull();
+
+  // 2. 保護画面 (SettingsPage) がサインイン画面へリダイレクトする
+  currentHeaders = new Headers({ cookie: replayedCookieHeader });
+  await expect(SettingsPage()).rejects.toThrow("NEXT_REDIRECT");
+
+  // 3. Server Action (getLibraryBooks) が未ログインエラーを返す
+  currentHeaders = new Headers({
+    cookie: replayedCookieHeader,
+    "next-action": "get-library-books-action",
+  });
+  expect(await getLibraryBooks({ status: "all", order: "desc", page: 1, pageSize: 10 })).toEqual({
+    error: "この操作にはログインが必要です",
+  });
+
+  // 4. 退会処理 (deleteUser) も未ログインエラーを返す
+  currentHeaders = new Headers({
+    cookie: replayedCookieHeader,
+    "next-action": "goodbye-action",
+  });
+  expect(await deleteUser(activeD1)).toBe("ログインしてください");
+}
+
+describe("deleteUser / goodbyeUser およびログアウト・失効後のCookie再送拒否", () => {
+  test("正常なログイン中は画面・Server Actionを利用でき、退会後はsession_tokenとsession_dataの両方を再送してもgetSession・画面・Server Actionのどれも通らない", async () => {
+    const { auth, cookieHeader } = await loginTestUser(activeD1);
+    const savedLoginCookies = cookieHeader();
+    const sessionTokenPair = savedLoginCookies
+      .split("; ")
+      .find((part) => part.startsWith("__Secure-better-auth.session_token="));
+    expect(sessionTokenPair).toBeTruthy();
+
+    // 配備前やキャッシュ有効時の session_data (compact / jwe) と session_token の両方を保持したCookieも保存しておく
+    const savedBothWithCompact = await issuePreDeploymentSessionDataCookie(activeD1, sessionTokenPair ?? "", "compact");
+    const savedBothWithJwe = await issuePreDeploymentSessionDataCookie(activeD1, sessionTokenPair ?? "", "jwe");
+
+    const sessionBefore = await auth.api.getSession({ headers: new Headers({ cookie: savedLoginCookies }) });
     expect(sessionBefore?.user.id).toBeTruthy();
 
-    // 読書記録も紐付けておく (CASCADE削除の確認)
+    // 読書記録も紐付けておく (CASCADE削除および正常ログイン中の取得確認)
     await activeDrizzleDb.insert(schema.books).values({
       id: "book-1",
       title: "テスト書籍",
@@ -320,8 +405,16 @@ describe("deleteUser / goodbyeUser", () => {
       status: "read",
     });
 
+    // 正常なログイン中は保護画面(SettingsPage)およびServer Action(getLibraryBooks)を従来どおり利用できる
+    currentHeaders = new Headers({ cookie: savedLoginCookies });
+    const renderedSettings = await SettingsPage();
+    expect(renderedSettings).toBeTruthy();
+    const activeBooksResult = await getLibraryBooks({ status: "all", order: "desc", page: 1, pageSize: 10 });
+    expect("books" in activeBooksResult && activeBooksResult.total).toBe(1);
+
+    // 退会実行
     currentHeaders = new Headers({
-      cookie: beforeDeleteCookieHeader,
+      cookie: savedLoginCookies,
       "next-action": "goodbye-action",
     });
     nextCookieWrites.clear();
@@ -329,7 +422,6 @@ describe("deleteUser / goodbyeUser", () => {
     const formData = new FormData();
     formData.set("phrase", "アカウントを削除");
     const result = await goodbyeUser({ success: false }, formData);
-
     expect(result).toEqual({ success: true, error: undefined });
 
     // 1. DB上の user / account / session / readingStatuses がすべて削除されている
@@ -339,54 +431,59 @@ describe("deleteUser / goodbyeUser", () => {
     expect(await activeDrizzleDb.select().from(schema.readingStatuses).all()).toHaveLength(0);
 
     // 2. サーバー側で session_token と session_data の両方が maxAge=0 で破棄されている
-    const expiredTokenCookie = nextCookieWrites.get("__Secure-better-auth.session_token");
-    const expiredDataCookie = nextCookieWrites.get("__Secure-better-auth.session_data");
-    expect(expiredTokenCookie?.options?.maxAge).toBe(0);
-    expect(expiredDataCookie?.options?.maxAge).toBe(0);
+    expect(nextCookieWrites.get("__Secure-better-auth.session_token")?.options?.maxAge).toBe(0);
+    expect(nextCookieWrites.get("__Secure-better-auth.session_data")?.options?.maxAge).toBe(0);
 
-    // 3. サーバーからのCookie破棄を反映した状態および古いsession_token単体では保護画面・操作を通過できない
-    for (const [name, entry] of nextCookieWrites.entries()) {
-      if (entry.options?.maxAge === 0 || entry.value === "") cookies.delete(name);
-    }
-    expect(await auth.api.getSession({ headers: new Headers({ cookie: cookieHeader() }) })).toBeNull();
-
-    const oldTokenPair = beforeDeleteCookieHeader
-      .split("; ")
-      .find((part) => part.startsWith("__Secure-better-auth.session_token="));
-    expect(oldTokenPair).toBeTruthy();
-
-    currentHeaders = new Headers({ cookie: oldTokenPair ?? "" });
-    expect(await getLibraryBooks({ status: "all", order: "desc", page: 1, pageSize: 10 })).toEqual({
-      error: "この操作にはログインが必要です",
-    });
-    await expect(SettingsPage()).rejects.toThrow("NEXT_REDIRECT");
-
-    // 4. 古い Cookie 一式(有効期限内の session_data JWE 含む)をそのまま再送しても退会操作は通らない
-    currentHeaders = new Headers({
-      cookie: beforeDeleteCookieHeader,
-      "next-action": "goodbye-action",
-    });
-    expect(await deleteUser(activeD1)).toBe("ログインしてください");
+    // 3. 監査再現: 退会前に保存しておいたCookie一式 (session_token + session_data 両方) を再送しても、
+    // 通常の getSession・保護画面・Server Action のどれも通らない
+    await assertAllProtectedPathsRejected(auth, savedLoginCookies);
+    await assertAllProtectedPathsRejected(auth, savedBothWithCompact);
+    await assertAllProtectedPathsRejected(auth, savedBothWithJwe);
   });
 
-  test("すでにDBセッションが失効している場合は有効期限内のcookieCache(JWE)が残っていても退会を拒否する", async () => {
+  test("ログアウト後およびDB上のセッション失効後は、保存しておいたsession_tokenとsession_dataの両方を再送してもgetSession・画面・Server Actionのどれも通らない", async () => {
+    // ケースA: ログアウト後の再送
     const { auth, cookieHeader } = await loginTestUser(activeD1);
-    const staleCachedCookieHeader = cookieHeader();
+    const savedLoginCookies = cookieHeader();
+    const sessionTokenPair = savedLoginCookies
+      .split("; ")
+      .find((part) => part.startsWith("__Secure-better-auth.session_token="));
+    expect(sessionTokenPair).toBeTruthy();
 
-    // 別端末や直接失効でDB側の session 行のみ先に消えた状態を再現 (cookieCache JWE は5分以内で有効)
-    await activeDrizzleDb.delete(schema.session);
+    const savedBothWithCompact = await issuePreDeploymentSessionDataCookie(activeD1, sessionTokenPair ?? "", "compact");
+    const savedBothWithJwe = await issuePreDeploymentSessionDataCookie(activeD1, sessionTokenPair ?? "", "jwe");
 
-    // 通常キャッシュ読取ではJWEがまだ生きている状態であることを確認
-    const cachedOnly = await auth.api.getSession({ headers: new Headers({ cookie: staleCachedCookieHeader }) });
-    expect(cachedOnly?.user.id).toBeTruthy();
+    const signOutRes = await auth.handler(
+      createServerRequest(`${TEST_BASE_URL}/api/auth/sign-out`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: TEST_BASE_URL,
+          cookie: savedLoginCookies,
+        },
+        body: "{}",
+      }),
+    );
+    expect(signOutRes.status).toBe(200);
 
-    // しかし退会(deleteUser)は disableCookieCache: true のため拒否し、user を削除しない
-    currentHeaders = new Headers({
-      cookie: staleCachedCookieHeader,
-      "next-action": "goodbye-action",
-    });
-    expect(await deleteUser(activeD1)).toBe("ログインしてください");
-    expect(await activeDrizzleDb.select().from(schema.user).all()).toHaveLength(1);
+    await assertAllProtectedPathsRejected(auth, savedLoginCookies);
+    await assertAllProtectedPathsRejected(auth, savedBothWithCompact);
+    await assertAllProtectedPathsRejected(auth, savedBothWithJwe);
+
+    // ケースB: DB側でのセッション期限切れ(失効)後の再送
+    const relogin = await loginTestUser(activeD1);
+    const reloginCookies = relogin.cookieHeader();
+    const reloginTokenPair = reloginCookies
+      .split("; ")
+      .find((part) => part.startsWith("__Secure-better-auth.session_token="));
+    const expiredCompact = await issuePreDeploymentSessionDataCookie(activeD1, reloginTokenPair ?? "", "compact");
+    const expiredJwe = await issuePreDeploymentSessionDataCookie(activeD1, reloginTokenPair ?? "", "jwe");
+
+    activeSqlite.run("UPDATE session SET expiresAt = ?", [Date.now() - 1000]);
+
+    await assertAllProtectedPathsRejected(relogin.auth, reloginCookies);
+    await assertAllProtectedPathsRejected(relogin.auth, expiredCompact);
+    await assertAllProtectedPathsRejected(relogin.auth, expiredJwe);
   });
 
   test("削除クエリでDB例外が発生した際もログにユーザーIDやSQLパラメータを残さない", async () => {

@@ -2,8 +2,11 @@ import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { betterAuth } from "better-auth";
 import { splitSetCookieHeader } from "better-auth/cookies";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { Kysely } from "kysely";
+import { D1Dialect } from "kysely-d1";
 import { Headers as ServerHeaders, Request as ServerRequest, Response as ServerResponse } from "undici";
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../db/migrations");
@@ -52,12 +55,18 @@ function createInMemoryD1() {
   }
 
   let sessionSelectCount = 0;
+  const executedSqlStatements: string[] = [];
+
+  const recordSql = (sqlText: string) => {
+    executedSqlStatements.push(sqlText.trim());
+    if (/\bfrom\s+["`]?session["`]?/i.test(sqlText) && /^\s*select\b/i.test(sqlText)) {
+      sessionSelectCount++;
+    }
+  };
 
   const createBoundStatement = (sqlText: string, params: unknown[]) => ({
     async all<T = Record<string, unknown>>() {
-      if (/\bfrom\s+["`]?session["`]?/i.test(sqlText) && /^\s*select\b/i.test(sqlText)) {
-        sessionSelectCount++;
-      }
+      recordSql(sqlText);
       const stmt = sqlite.prepare(sqlText);
       if (stmt.columnNames.length > 0) {
         const results = stmt.all(...(params as never[])) as T[];
@@ -71,17 +80,20 @@ function createInMemoryD1() {
       };
     },
     async run() {
+      recordSql(sqlText);
       const stmt = sqlite.prepare(sqlText);
       const res = stmt.run(...(params as never[]));
       return { results: [], success: true, meta: { changes: res.changes, last_row_id: Number(res.lastInsertRowid) } };
     },
     async first<T = Record<string, unknown>>(colName?: string) {
+      recordSql(sqlText);
       const stmt = sqlite.prepare(sqlText);
       const row = stmt.get(...(params as never[])) as Record<string, unknown> | null;
       if (!row) return null;
       return (colName ? row[colName] : row) as T;
     },
     async raw<T = unknown[]>() {
+      recordSql(sqlText);
       const stmt = sqlite.prepare(sqlText);
       return stmt.values(...(params as never[])) as T[];
     },
@@ -119,8 +131,10 @@ function createInMemoryD1() {
     sqlite,
     d1,
     getSessionSelectCount: () => sessionSelectCount,
-    resetSessionSelectCount: () => {
+    getExecutedSqlStatements: () => [...executedSqlStatements],
+    resetQueryCounters: () => {
       sessionSelectCount = 0;
+      executedSqlStatements.length = 0;
     },
   };
 }
@@ -155,22 +169,12 @@ class CookieJar {
     }
   }
 
-  applyNextCookieWrites(writes: Map<string, StoredCookie>) {
-    for (const [name, entry] of writes.entries()) {
-      if (entry.options?.maxAge === 0 || entry.value === "") {
-        this.store.delete(name);
-      } else {
-        this.store.set(name, encodeURIComponent(entry.value));
-      }
-    }
-  }
-
   get(name: string): string | undefined {
     return this.store.get(name);
   }
 
-  delete(name: string) {
-    this.store.delete(name);
+  set(name: string, value: string) {
+    this.store.set(name, value);
   }
 
   header(): string {
@@ -178,10 +182,47 @@ class CookieJar {
       .map(([k, v]) => `${k}=${v}`)
       .join("; ");
   }
+}
 
-  snapshot(): Map<string, string> {
-    return new Map(this.store);
-  }
+/**
+ * 配備前に発行されていた session_data Cookie（旧 compact 形式 / 暗号化 jwe 形式）を生成する補助関数
+ */
+async function issuePreDeploymentSessionDataCookie(
+  d1: D1Database,
+  sessionTokenCookiePair: string,
+  strategy: "compact" | "jwe",
+): Promise<string> {
+  const preDeployAuth = betterAuth({
+    baseURL: TEST_BASE_URL,
+    secret: TEST_SECRET,
+    database: {
+      db: new Kysely({ dialect: new D1Dialect({ database: d1 }) }),
+      type: "sqlite",
+    },
+    session: {
+      cookieCache: {
+        enabled: true,
+        maxAge: 5 * 60,
+        strategy,
+      },
+    },
+  });
+
+  const res = await preDeployAuth.handler(
+    createServerRequest(`${TEST_BASE_URL}/api/auth/get-session`, {
+      method: "GET",
+      headers: {
+        cookie: sessionTokenCookiePair,
+      },
+    }),
+  );
+  expect(res.status).toBe(200);
+
+  const jar = new CookieJar();
+  jar.applyResponse(res);
+  const sessionData = jar.get("__Secure-better-auth.session_data");
+  expect(sessionData).toBeTruthy();
+  return `${sessionTokenCookiePair}; __Secure-better-auth.session_data=${sessionData}`;
 }
 
 let getAuth: typeof import("./auth").getAuth;
@@ -394,7 +435,7 @@ async function performOAuthLogin(
   return { authUrl, callbackRes };
 }
 
-describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)", () => {
+describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認可連携)", () => {
   test("Google認可URLはopenidとemailのみを要求し、profileおよびinclude_granted_scopesを含めない", async () => {
     const { d1 } = createInMemoryD1();
     const auth = getAuth(d1);
@@ -424,7 +465,7 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     expect(parsed.searchParams.has("include_granted_scopes")).toBe(false);
   });
 
-  test("新規登録および更新時にuserの氏名・アイコン、sessionのIP・UA、accountの各トークンをDBへ残さない", async () => {
+  test("新規登録および更新時にuserの氏名・アイコン、sessionのIP・UA、accountの各トークンをDBへ残さず、session_dataを発行しない", async () => {
     const { sqlite, d1 } = createInMemoryD1();
     const auth = getAuth(d1);
     const jar = new CookieJar();
@@ -438,6 +479,10 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     });
 
     await performOAuthLogin(auth, "google", jar);
+
+    // session_token のみ発行され、session_data (cookieCache) は新しく発行されない
+    expect(jar.get("__Secure-better-auth.session_token")).toBeTruthy();
+    expect(jar.get("__Secure-better-auth.session_data")).toBeUndefined();
 
     const userRow = sqlite.query("SELECT name, email, image FROM user").get() as {
       name: string | null;
@@ -505,7 +550,7 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     });
   });
 
-  test("既存ユーザーの再ログイン(name=NULLの旧行含む)とGoogle/GitHub同一メール自動連携が動作し、更新時もトークンを残さない", async () => {
+  test("氏名がNULLの既存ユーザーが正規化プラグインなしでもログイン・再ログイン・Google/GitHub同一メール自動連携でき、更新時もトークンを残さない", async () => {
     const { sqlite, d1 } = createInMemoryD1();
     const auth = getAuth(d1);
 
@@ -519,14 +564,14 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
 
     installOAuthProviderFetchMock({});
 
-    // 1. 既存Googleアカウントでの再ログイン -> account.update フックでトークンが消去され、同一ユーザーとしてログインできる
-    const googleJar = new CookieJar();
-    await performOAuthLogin(auth, "google", googleJar);
+    // 1. 既存Googleアカウントでの初回ログイン -> account.update フックでトークンが消去され、name=NULL のままログインできる
+    const firstGoogleJar = new CookieJar();
+    await performOAuthLogin(auth, "google", firstGoogleJar);
 
-    const googleSession = await auth.api.getSession({
-      headers: new Headers({ cookie: googleJar.header() }),
+    const firstSession = await auth.api.getSession({
+      headers: new Headers({ cookie: firstGoogleJar.header() }),
     });
-    expect(googleSession?.user.id).toBe("legacy-user-1");
+    expect(firstSession?.user.id).toBe("legacy-user-1");
 
     const updatedGoogleAcc = sqlite
       .query(
@@ -541,7 +586,16 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
       refreshTokenExpiresAt: null,
     });
 
-    // 2. 同一検証済みメールのGitHubでログイン -> 新規ユーザーを作らず legacy-user-1 に自動連携される
+    // 2. 氏名が NULL のまま再度 Google で再ログインできる
+    const secondGoogleJar = new CookieJar();
+    await performOAuthLogin(auth, "google", secondGoogleJar);
+
+    const secondSession = await auth.api.getSession({
+      headers: new Headers({ cookie: secondGoogleJar.header() }),
+    });
+    expect(secondSession?.user.id).toBe("legacy-user-1");
+
+    // 3. 同一検証済みメールのGitHubでログイン -> 新規ユーザーを作らず legacy-user-1 に自動連携される
     const githubJar = new CookieJar();
     await performOAuthLogin(auth, "github", githubJar);
 
@@ -562,68 +616,79 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     ]);
   });
 
-  test("cookieCacheがJWEで暗号化され、5分経過後のキャッシュ期限切れ時もServer ActionからnextCookies()経由で再発行される", async () => {
-    const { d1, getSessionSelectCount, resetSessionSelectCount } = createInMemoryD1();
+  test("配備前に発行されたsession_data(旧compact形式および暗号化jwe形式)が残っていても無視して毎回DBで確認し、session_dataを新しく発行しない", async () => {
+    const { sqlite, d1, getSessionSelectCount, getExecutedSqlStatements, resetQueryCounters } = createInMemoryD1();
     const auth = getAuth(d1);
     const jar = new CookieJar();
 
     installOAuthProviderFetchMock({});
     await performOAuthLogin(auth, "google", jar);
 
-    const rawSessionData = decodeURIComponent(jar.get("__Secure-better-auth.session_data") ?? "");
-    expect(rawSessionData).toBeTruthy();
-    // Compact JWE は5セグメント(header.encryptedKey.iv.ciphertext.tag)であり平文を含まない
-    const jweParts = rawSessionData.split(".");
-    expect(jweParts).toHaveLength(5);
-    const protectedHeader = JSON.parse(Buffer.from(jweParts[0], "base64url").toString("utf-8")) as {
-      alg: string;
-      enc: string;
-    };
-    expect(protectedHeader.alg).toBe("dir");
-    expect(protectedHeader.enc).toBe("A256CBC-HS512");
-    expect(Buffer.from(rawSessionData).toString("utf-8")).not.toContain("reader@example.test");
-
-    // キャッシュ有効期間中はD1のsessionテーブルを引かずに検証できる
-    resetSessionSelectCount();
-    const cachedSession = await auth.api.getSession({
-      headers: new Headers({ cookie: jar.header() }),
-    });
-    expect(cachedSession?.user.email).toBe("reader@example.test");
-    expect(getSessionSelectCount()).toBe(0);
-
-    // 5分経過して __Secure-better-auth.session_data がブラウザから消滅した状態を再現
-    jar.delete("__Secure-better-auth.session_data");
+    // ログイン時点で session_data は発行されていない
     expect(jar.get("__Secure-better-auth.session_data")).toBeUndefined();
+    const sessionTokenPair = `__Secure-better-auth.session_token=${jar.get("__Secure-better-auth.session_token")}`;
 
-    // Server Action コンテキスト (next-action ヘッダーあり) で getSession を呼ぶと nextCookies() が session_data を再発行する
+    // 通常の getSession 1回あたりのD1発行SQL数を確認 (session検索 + user検索の2クエリ、session_data新規発行なし)
+    resetQueryCounters();
+    const normalRes = await auth.handler(
+      createServerRequest(`${TEST_BASE_URL}/api/auth/get-session`, {
+        method: "GET",
+        headers: { cookie: sessionTokenPair },
+      }),
+    );
+    expect(normalRes.status).toBe(200);
+    expect(getSessionSelectCount()).toBe(1);
+    expect(getExecutedSqlStatements()).toHaveLength(2);
+    const normalJar = new CookieJar();
+    normalJar.applyResponse(normalRes);
+    expect(normalJar.get("__Secure-better-auth.session_data")).toBeUndefined();
+
+    // Server Action コンテキストで getSession を呼んでも session_data は新しく発行されない
     nextRequestHeaders = new Headers({
-      cookie: jar.header(),
+      cookie: sessionTokenPair,
       "next-action": "server-action-id",
     });
     nextCookieWrites.clear();
-    resetSessionSelectCount();
+    const actionSession = await auth.api.getSession({ headers: nextRequestHeaders });
+    expect(actionSession?.user.email).toBe("reader@example.test");
+    expect(nextCookieWrites.get("__Secure-better-auth.session_data")).toBeUndefined();
 
-    const refreshedSession = await auth.api.getSession({
-      headers: nextRequestHeaders,
+    // 配備前に発行されていた旧形式(compact)と暗号化形式(jwe)の有効な session_data をそれぞれ用意
+    const cookieWithLegacyCompactData = await issuePreDeploymentSessionDataCookie(d1, sessionTokenPair, "compact");
+    const cookieWithLegacyJweData = await issuePreDeploymentSessionDataCookie(d1, sessionTokenPair, "jwe");
+
+    // 1. 旧形式(compact)の session_data が残っていてもキャッシュを使わずDBの session テーブルへ問い合わせる
+    resetQueryCounters();
+    const compactChecked = await auth.api.getSession({
+      headers: new Headers({ cookie: cookieWithLegacyCompactData }),
     });
-    expect(refreshedSession?.user.id).toBe(cachedSession?.user.id);
+    expect(compactChecked?.user.email).toBe("reader@example.test");
     expect(getSessionSelectCount()).toBe(1);
 
-    const reissuedCookie = nextCookieWrites.get("__Secure-better-auth.session_data");
-    expect(reissuedCookie).toBeDefined();
-    expect(reissuedCookie?.value.split(".")).toHaveLength(5);
-
-    // 再発行された cookieCache をブラウザが保持すると、次のリクエストは再びD1クエリ0回で解決される
-    jar.applyNextCookieWrites(nextCookieWrites);
-    resetSessionSelectCount();
-    const cachedAgain = await auth.api.getSession({
-      headers: new Headers({ cookie: jar.header() }),
+    // 2. 暗号化形式(jwe)の session_data が残っていてもキャッシュを使わずDBの session テーブルへ問い合わせる
+    resetQueryCounters();
+    const jweChecked = await auth.api.getSession({
+      headers: new Headers({ cookie: cookieWithLegacyJweData }),
     });
-    expect(cachedAgain?.user.id).toBe(cachedSession?.user.id);
-    expect(getSessionSelectCount()).toBe(0);
+    expect(jweChecked?.user.email).toBe("reader@example.test");
+    expect(getSessionSelectCount()).toBe(1);
+
+    // 3. DB側でセッションが期限切れになった後は、5分有効期限内の旧compact / jwe の session_data が残っていても通らない
+    sqlite.run("UPDATE session SET expiresAt = ?", [Date.now() - 1000]);
+
+    expect(
+      await auth.api.getSession({
+        headers: new Headers({ cookie: cookieWithLegacyCompactData }),
+      }),
+    ).toBeNull();
+    expect(
+      await auth.api.getSession({
+        headers: new Headers({ cookie: cookieWithLegacyJweData }),
+      }),
+    ).toBeNull();
   });
 
-  test("ログアウトでセッション行とCookieが破棄され、ログアウト後は古いsession_tokenでも通過しない", async () => {
+  test("監査再現: session_tokenとsession_dataの両方を保存してログアウトした後は再送しても通常のgetSessionを通らず、ログイン中は正常に利用できる", async () => {
     const { d1 } = createInMemoryD1();
     const auth = getAuth(d1);
     const jar = new CookieJar();
@@ -631,9 +696,18 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     installOAuthProviderFetchMock({});
     await performOAuthLogin(auth, "google", jar);
 
-    const oldTokenOnlyCookie = `__Secure-better-auth.session_token=${jar.get("__Secure-better-auth.session_token")}`;
-    const oldFullCookieHeader = jar.header();
+    const sessionTokenPair = `__Secure-better-auth.session_token=${jar.get("__Secure-better-auth.session_token")}`;
+    // ログイン応答のCookie一式に加え、session_token と有効な session_data (compact / jwe) の両方を揃えたヘッダーを保存
+    const savedLoginCookies = jar.header();
+    const savedBothWithCompact = await issuePreDeploymentSessionDataCookie(d1, sessionTokenPair, "compact");
+    const savedBothWithJwe = await issuePreDeploymentSessionDataCookie(d1, sessionTokenPair, "jwe");
 
+    // 正常なログイン中は従来どおりセッションを取得できる
+    expect((await auth.api.getSession({ headers: new Headers({ cookie: savedLoginCookies }) }))?.user.email).toBe(
+      "reader@example.test",
+    );
+
+    // ログアウト実行
     const signOutRes = await auth.handler(
       createServerRequest(`${TEST_BASE_URL}/api/auth/sign-out`, {
         method: "POST",
@@ -648,23 +722,43 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     expect(signOutRes.status).toBe(200);
     jar.applyResponse(signOutRes);
 
-    // レスポンスのSet-Cookieで両方のセッションCookieが破棄される
     expect(jar.get("__Secure-better-auth.session_token")).toBeUndefined();
     expect(jar.get("__Secure-better-auth.session_data")).toBeUndefined();
 
-    // 破棄後のブラウザCookieではセッションを取得できない
-    expect(await auth.api.getSession({ headers: new Headers({ cookie: jar.header() }) })).toBeNull();
+    // ログアウト後は保存しておいた両方のCookieを再送しても、disableCookieCache指定なしの通常getSessionを通過しない
+    expect(await auth.api.getSession({ headers: new Headers({ cookie: savedLoginCookies }) })).toBeNull();
+    expect(await auth.api.getSession({ headers: new Headers({ cookie: savedBothWithCompact }) })).toBeNull();
+    expect(await auth.api.getSession({ headers: new Headers({ cookie: savedBothWithJwe }) })).toBeNull();
+  });
 
-    // 古い session_token をリプレイしてもDBから削除済みのため拒否される
-    expect(await auth.api.getSession({ headers: new Headers({ cookie: oldTokenOnlyCookie }) })).toBeNull();
+  test("nextCookies()によりServer Actionでのセッション有効期限延長がsession_token Cookieへ反映され、session_dataは発行されない", async () => {
+    const { sqlite, d1 } = createInMemoryD1();
+    const auth = getAuth(d1);
+    const jar = new CookieJar();
 
-    // disableCookieCache: true (退会などの重要操作) では古い session_data JWE ごとリプレイしても拒否される
-    expect(
-      await auth.api.getSession({
-        headers: new Headers({ cookie: oldFullCookieHeader }),
-        query: { disableCookieCache: true },
-      }),
-    ).toBeNull();
+    installOAuthProviderFetchMock({});
+    await performOAuthLogin(auth, "google", jar);
+
+    // updateAge (デフォルト24時間) を経過した状態を再現するため、残り有効期限を5日(7日未満-1日以上経過)に調整
+    const fiveDaysLaterMs = Date.now() + 5 * 24 * 60 * 60 * 1000;
+    sqlite.run("UPDATE session SET expiresAt = ?", [fiveDaysLaterMs]);
+
+    nextRequestHeaders = new Headers({
+      cookie: jar.header(),
+      "next-action": "server-action-id",
+    });
+    nextCookieWrites.clear();
+
+    const refreshed = await auth.api.getSession({
+      headers: nextRequestHeaders,
+    });
+    expect(refreshed?.user.email).toBe("reader@example.test");
+
+    // session_token の有効期限延長が nextCookies() 経由で書き込まれ、session_data は発行されない
+    const updatedTokenCookie = nextCookieWrites.get("__Secure-better-auth.session_token");
+    expect(updatedTokenCookie?.value).toBeTruthy();
+    expect(Number(updatedTokenCookie?.options?.maxAge)).toBeGreaterThan(0);
+    expect(nextCookieWrites.get("__Secure-better-auth.session_data")).toBeUndefined();
   });
 
   test("IP非保存設定でも本番のメモリレート制限が機能し、同一IPからの連続サインイン試行を429で制限する", async () => {
@@ -672,13 +766,10 @@ describe("getAuth (PII最小化・JWE cookieCache・nextCookies・認可連携)"
     (process.env as Record<string, string | undefined>).NODE_ENV = "production";
 
     try {
-      // isProduction はモジュール初期化時ではなく createAuthContext 内で参照されるが、
-      // 環境定数がキャッシュされている場合に備え auth.handler の /sign-in/social ルールを検証する
       const { d1 } = createInMemoryD1();
       const auth = getAuth(d1);
       const ctx = await auth.$context;
 
-      // テスト環境では isProduction=false のためデフォルト設定の window/max/storage と有効化時の動作を確認
       expect(ctx.rateLimit.storage).toBe("memory");
       expect(ctx.rateLimit.window).toBe(10);
       expect(ctx.rateLimit.max).toBe(100);
