@@ -90,7 +90,14 @@ export default async function Search(props: Props) {
       <SearchResults>
         {query ? (
           <Suspense fallback={<SearchLoading />} key={Object.values(searchParams).join("_")}>
-            <SearchResult query={query} searchType={searchType} ndc={ndc} sensitive={sensitive} currentPage={page} />
+            <SearchResult
+              userId={session.user.id}
+              query={query}
+              searchType={searchType}
+              ndc={ndc}
+              sensitive={sensitive}
+              currentPage={page}
+            />
           </Suspense>
         ) : (
           <SayTako message="ｹﾝｻｸｼﾃﾈ" />

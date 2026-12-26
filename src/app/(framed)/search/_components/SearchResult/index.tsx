@@ -1,11 +1,9 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
-import { headers } from "next/headers";
 import BookList from "@/components/BookList";
 import MessageTako from "@/components/MessageTako";
 import Pagination from "@/components/Pagination";
 import { getAllNgWords } from "@/db/queries/ngWords";
 import { getStatusesByBookIds } from "@/db/queries/status";
-import { getAuth } from "@/lib/auth";
 import { searchBooksFromNDL } from "@/lib/ndl";
 import type { NDC } from "@/types/ndc";
 import { DEFAULT_SEARCH_TYPE, type SearchType } from "@/types/search";
@@ -15,6 +13,7 @@ import SearchError from "../SearchError";
 const SEARCH_COUNT = 24;
 
 export type SearchResultProps = {
+  userId: string;
   query: string;
   searchType?: SearchType;
   currentPage: number;
@@ -23,22 +22,18 @@ export type SearchResultProps = {
 };
 
 export async function SearchResult({
+  userId,
   query,
   searchType = DEFAULT_SEARCH_TYPE,
   currentPage,
   ndc,
   sensitive,
 }: SearchResultProps) {
-  const { env } = getCloudflareContext();
-
-  const auth = getAuth(env.DB);
-  const session = await auth.api.getSession({
-    headers: await headers(),
-  });
-
-  if (!session?.user?.id) {
+  if (!userId) {
     return <p className="mt-12 text-center">ログインが必要です</p>;
   }
+
+  const { env } = getCloudflareContext();
 
   const ngWords = sensitive ? [] : await getAllNgWords(env.DB);
 
@@ -72,7 +67,7 @@ export async function SearchResult({
       <MessageTako
         className="mt-16"
         title="見つかりませんでした"
-        decoration={<span className="-right-8 absolute top-0 text-5xl">❓</span>}
+        decoration={<span className="absolute top-0 -right-8 text-5xl">❓</span>}
       >
         <p className="mt-3">該当する書籍が見つかりませんでした。</p>
         <p>キーワードを変更して、再度お試しください。</p>
@@ -80,7 +75,7 @@ export async function SearchResult({
     );
   }
 
-  const items = await getStatusesByBookIds(env.DB, session.user.id, result.books);
+  const items = await getStatusesByBookIds(env.DB, userId, result.books);
   const totalPage = Math.ceil(result.meta.totalResults / SEARCH_COUNT);
 
   return (

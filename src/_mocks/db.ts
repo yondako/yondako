@@ -6,6 +6,12 @@ import * as schema from "@/db/schema";
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../db/migrations");
 
+type BatchExecutable = {
+  _prepare: () => {
+    execute: () => unknown;
+  };
+};
+
 export type TestDB = ReturnType<typeof createTestDB>;
 
 /**
@@ -14,7 +20,7 @@ export type TestDB = ReturnType<typeof createTestDB>;
  * 実際のマイグレーションSQLを適用するため、本番(D1)と同じスキーマでテストできる
  * @returns drizzleのインスタンス
  */
-export function createTestDB(): ReturnType<typeof drizzle<typeof schema>> {
+export function createTestDB() {
   const sqlite = new Database(":memory:");
 
   // D1はFK制約が有効なため挙動を合わせる
@@ -22,7 +28,20 @@ export function createTestDB(): ReturnType<typeof drizzle<typeof schema>> {
 
   applyMigrations(sqlite);
 
-  return drizzle(sqlite, { schema });
+  const db = drizzle(sqlite, { schema });
+  // D1の db.batch() と同じく、全クエリを単一トランザクションで原子的に実行する
+  const batch = async <T extends readonly BatchExecutable[]>(queries: T): Promise<unknown[]> =>
+    sqlite.transaction(() =>
+      queries.map((query) => {
+        const result = query._prepare().execute();
+        if (typeof result === "object" && result !== null && "sync" in result && typeof result.sync === "function") {
+          return result.sync();
+        }
+        return result;
+      }),
+    )();
+
+  return Object.assign(db, { batch });
 }
 
 /**
