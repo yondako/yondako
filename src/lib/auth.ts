@@ -1,7 +1,9 @@
 import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
+import type { GithubProfile } from "better-auth/social-providers";
 import { Kysely } from "kysely";
 import { D1Dialect } from "kysely-d1";
+import { assertPseudonymousEmail, toPseudonymousEmail } from "./emailPseudonym";
 import { formatErrorForLog, sanitizeLogMessage } from "./logError";
 
 const clearedAccountTokens = {
@@ -68,32 +70,78 @@ export const getAuth = (dbInstance: D1Database) => {
       github: {
         clientId: process.env.AUTH_GITHUB_ID || "",
         clientSecret: process.env.AUTH_GITHUB_SECRET || "",
+        disableDefaultScope: true,
+        scope: ["read:user"],
+        async getUserInfo(token) {
+          if (!token.accessToken) {
+            return null;
+          }
+
+          try {
+            const res = await fetch("https://api.github.com/user", {
+              headers: {
+                Authorization: `Bearer ${token.accessToken}`,
+                "User-Agent": "better-auth",
+                Accept: "application/vnd.github+json",
+              },
+            });
+
+            if (!res.ok) {
+              return null;
+            }
+
+            const profile = (await res.json()) as GithubProfile;
+            return {
+              user: {
+                name: "",
+                email: toPseudonymousEmail("github", profile.id),
+                emailVerified: false,
+              },
+              data: profile,
+            };
+          } catch (e) {
+            console.error("[GitHub OAuth] Failed to fetch user profile:", formatErrorForLog(e));
+            return null;
+          }
+        },
       },
       google: {
         clientId: process.env.AUTH_GOOGLE_ID || "",
         clientSecret: process.env.AUTH_GOOGLE_SECRET || "",
         disableDefaultScope: true,
-        scope: ["openid", "email"],
+        scope: ["openid"],
         includeGrantedScopes: false,
+        mapProfileToUser: ({ sub }) => ({
+          email: toPseudonymousEmail("google", sub),
+          emailVerified: false,
+        }),
       },
     },
     databaseHooks: {
       user: {
         create: {
-          before: async (user) => ({
-            data: {
-              ...user,
-              ...clearedUserProfile,
-            },
-          }),
+          before: async (user) => {
+            assertPseudonymousEmail(user.email);
+            return {
+              data: {
+                ...user,
+                ...clearedUserProfile,
+              },
+            };
+          },
         },
         update: {
-          before: async (user) => ({
-            data: {
-              ...user,
-              ...clearedUserProfile,
-            },
-          }),
+          before: async (user) => {
+            if (user.email !== undefined) {
+              assertPseudonymousEmail(user.email);
+            }
+            return {
+              data: {
+                ...user,
+                ...clearedUserProfile,
+              },
+            };
+          },
         },
       },
       session: {
