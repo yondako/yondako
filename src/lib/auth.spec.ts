@@ -354,7 +354,7 @@ function installOAuthProviderFetchMock(options: {
         access_token: "gho_secret_github_access_token",
         refresh_token: "ghr_secret_github_refresh_token",
         token_type: "bearer",
-        scope: "read:user,user:email",
+        scope: "read:user",
       });
     }
 
@@ -370,16 +370,7 @@ function installOAuthProviderFetchMock(options: {
     }
 
     if (url === "https://api.github.com/user/emails") {
-      return Response.json(
-        options.githubEmails ?? [
-          {
-            email: "reader@example.test",
-            primary: true,
-            verified: true,
-            visibility: "private",
-          },
-        ],
-      );
+      throw new Error("/user/emails should not be called when user:email scope is removed");
     }
 
     return realFetch(input, init);
@@ -436,11 +427,11 @@ async function performOAuthLogin(
 }
 
 describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認可連携)", () => {
-  test("Google認可URLはopenidとemailのみを要求し、profileおよびinclude_granted_scopesを含めない", async () => {
+  test("Googleはopenidのみ、GitHubはread:userのみを要求し、メール権限やprofile・include_granted_scopesを含めない", async () => {
     const { d1 } = createInMemoryD1();
     const auth = getAuth(d1);
 
-    const res = await auth.handler(
+    const googleRes = await auth.handler(
       createServerRequest(`${TEST_BASE_URL}/api/auth/sign-in/social`, {
         method: "POST",
         headers: {
@@ -455,23 +446,42 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
       }),
     );
 
-    const { url } = (await res.json()) as { url: string };
-    const parsed = new URL(url);
-    const scopes = (parsed.searchParams.get("scope") ?? "").split(/\s+/).filter(Boolean);
+    const { url: googleUrl } = (await googleRes.json()) as { url: string };
+    const parsedGoogle = new URL(googleUrl);
+    const googleScopes = (parsedGoogle.searchParams.get("scope") ?? "").split(/\s+/).filter(Boolean);
 
-    expect(scopes).toContain("openid");
-    expect(scopes).toContain("email");
-    expect(scopes).not.toContain("profile");
-    expect(parsed.searchParams.has("include_granted_scopes")).toBe(false);
+    expect(googleScopes).toEqual(["openid"]);
+    expect(parsedGoogle.searchParams.has("include_granted_scopes")).toBe(false);
+
+    const githubRes = await auth.handler(
+      createServerRequest(`${TEST_BASE_URL}/api/auth/sign-in/social`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: TEST_BASE_URL,
+        },
+        body: JSON.stringify({
+          provider: "github",
+          callbackURL: "/library/want_read",
+          disableRedirect: true,
+        }),
+      }),
+    );
+
+    const { url: githubUrl } = (await githubRes.json()) as { url: string };
+    const parsedGithub = new URL(githubUrl);
+    const githubScopes = (parsedGithub.searchParams.get("scope") ?? "").split(/[\s,]+/).filter(Boolean);
+
+    expect(githubScopes).toEqual(["read:user"]);
   });
 
-  test("新規登録および更新時にuserの氏名・アイコン、sessionのIP・UA、accountの各トークンをDBへ残さず、session_dataを発行しない", async () => {
+  test("新規登録および更新時に生のメール・氏名・アイコン、sessionのIP・UA、accountの各トークンをDBへ残さず、session_dataを発行しない", async () => {
     const { sqlite, d1 } = createInMemoryD1();
     const auth = getAuth(d1);
     const jar = new CookieJar();
 
     installOAuthProviderFetchMock({
-      // 万が一プロバイダがname/pictureを返した場合でも保存しないことを検証
+      // 万が一プロバイダがemail/name/pictureを返した場合でも保存しないことを検証
       googleClaims: {
         name: "保存してはいけない氏名",
         picture: "https://lh3.example.test/avatar.png",
@@ -491,7 +501,7 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
     };
     expect(userRow).toEqual({
       name: "",
-      email: "reader@example.test",
+      email: "google-google-sub-1001@users.yondako.invalid",
       image: null,
     });
 
@@ -550,7 +560,7 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
     });
   });
 
-  test("氏名がNULLの既存ユーザーが正規化プラグインなしでもログイン・再ログイン・Google/GitHub同一メール自動連携でき、更新時もトークンを残さない", async () => {
+  test("氏名がNULLの既存ユーザーが正規化プラグインなしでもログイン・再ログインでき、別サービスでの新規ログインは別利用者になりトークンも残さない", async () => {
     const { sqlite, d1 } = createInMemoryD1();
     const auth = getAuth(d1);
 
@@ -595,17 +605,19 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
     });
     expect(secondSession?.user.id).toBe("legacy-user-1");
 
-    // 3. 同一検証済みメールのGitHubでログイン -> 新規ユーザーを作らず legacy-user-1 に自動連携される
+    // 3. 未連携の別サービス(GitHub)でログインすると、同一メールであっても別の利用者として新規作成される
     const githubJar = new CookieJar();
     await performOAuthLogin(auth, "github", githubJar);
 
     const githubSession = await auth.api.getSession({
       headers: new Headers({ cookie: githubJar.header() }),
     });
-    expect(githubSession?.user.id).toBe("legacy-user-1");
+    expect(githubSession?.user.id).toBeTruthy();
+    expect(githubSession?.user.id).not.toBe("legacy-user-1");
+    expect(githubSession?.user.email).toBe("github-2002@users.yondako.invalid");
 
     const userCount = sqlite.query("SELECT COUNT(*) as count FROM user").get() as { count: number };
-    expect(userCount.count).toBe(1);
+    expect(userCount.count).toBe(2);
 
     const accounts = sqlite
       .query("SELECT providerId, accessToken, refreshToken, idToken FROM account ORDER BY providerId")
@@ -650,7 +662,7 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
     });
     nextCookieWrites.clear();
     const actionSession = await auth.api.getSession({ headers: nextRequestHeaders });
-    expect(actionSession?.user.email).toBe("reader@example.test");
+    expect(actionSession?.user.email).toBe("google-google-sub-1001@users.yondako.invalid");
     expect(nextCookieWrites.get("__Secure-better-auth.session_data")).toBeUndefined();
 
     // 配備前に発行されていた旧形式(compact)と暗号化形式(jwe)の有効な session_data をそれぞれ用意
@@ -662,7 +674,7 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
     const compactChecked = await auth.api.getSession({
       headers: new Headers({ cookie: cookieWithLegacyCompactData }),
     });
-    expect(compactChecked?.user.email).toBe("reader@example.test");
+    expect(compactChecked?.user.email).toBe("google-google-sub-1001@users.yondako.invalid");
     expect(getSessionSelectCount()).toBe(1);
 
     // 2. 暗号化形式(jwe)の session_data が残っていてもキャッシュを使わずDBの session テーブルへ問い合わせる
@@ -670,7 +682,7 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
     const jweChecked = await auth.api.getSession({
       headers: new Headers({ cookie: cookieWithLegacyJweData }),
     });
-    expect(jweChecked?.user.email).toBe("reader@example.test");
+    expect(jweChecked?.user.email).toBe("google-google-sub-1001@users.yondako.invalid");
     expect(getSessionSelectCount()).toBe(1);
 
     // 3. DB側でセッションが期限切れになった後は、5分有効期限内の旧compact / jwe の session_data が残っていても通らない
@@ -704,7 +716,7 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
 
     // 正常なログイン中は従来どおりセッションを取得できる
     expect((await auth.api.getSession({ headers: new Headers({ cookie: savedLoginCookies }) }))?.user.email).toBe(
-      "reader@example.test",
+      "google-google-sub-1001@users.yondako.invalid",
     );
 
     // ログアウト実行
@@ -752,7 +764,7 @@ describe("getAuth (PII最小化・毎回DBログイン確認・nextCookies・認
     const refreshed = await auth.api.getSession({
       headers: nextRequestHeaders,
     });
-    expect(refreshed?.user.email).toBe("reader@example.test");
+    expect(refreshed?.user.email).toBe("google-google-sub-1001@users.yondako.invalid");
 
     // session_token の有効期限延長が nextCookies() 経由で書き込まれ、session_data は発行されない
     const updatedTokenCookie = nextCookieWrites.get("__Secure-better-auth.session_token");
