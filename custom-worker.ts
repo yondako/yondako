@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { default as handler } from "./.open-next/worker.js";
 import { getDB } from "./src/db";
 import { books } from "./src/db/schema/book";
+import { formatErrorForLog } from "./src/lib/logError";
 import { fetchThumbnailUrl } from "./src/lib/thumbnail/rakuten";
 
 const MAX_RETRY_ATTEMPTS = 3;
@@ -31,10 +32,16 @@ export default {
 
         message.ack();
       } catch (error) {
-        console.error(`Failed to fetch thumbnail for ${isbn}:`, error);
+        console.error("[Queue:thumbnail] Failed to fetch thumbnail:", {
+          bookId,
+          ...formatErrorForLog(error),
+        });
 
         if (message.attempts >= MAX_RETRY_ATTEMPTS) {
-          console.error(`Max retries exceeded for ${isbn}`);
+          console.error("[Queue:thumbnail] Max retries exceeded:", {
+            bookId,
+            attempts: message.attempts,
+          });
           message.ack();
         } else {
           message.retry();

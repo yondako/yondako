@@ -2,6 +2,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { eq } from "drizzle-orm";
 import { headers } from "next/headers";
 import { getAuth } from "@/lib/auth";
+import { formatErrorForLog } from "@/lib/logError";
 import { getDB } from "..";
 import * as userDBSchema from "../schema/user";
 
@@ -12,13 +13,14 @@ import * as userDBSchema from "../schema/user";
  */
 export async function deleteUser(dbInstance: D1Database): Promise<string | undefined> {
   const { env } = getCloudflareContext();
-  const auth = getAuth(env.DB);
+  const auth = getAuth(env.DB ?? dbInstance);
+  const requestHeaders = await headers();
 
   const session = await auth.api.getSession({
-    headers: await headers(),
+    headers: requestHeaders,
   });
 
-  if (!session || !session.user?.id) {
+  if (!session?.user?.id) {
     return "ログインしてください";
   }
 
@@ -27,7 +29,15 @@ export async function deleteUser(dbInstance: D1Database): Promise<string | undef
   try {
     await userDB.delete(userDBSchema.user).where(eq(userDBSchema.user.id, session.user.id));
   } catch (e) {
-    console.error("Failed to delete user:", e);
+    console.error("[deleteUser] Failed to delete user:", formatErrorForLog(e));
     return "アカウントの削除に失敗しました";
+  }
+
+  try {
+    await auth.api.signOut({
+      headers: requestHeaders,
+    });
+  } catch (e) {
+    console.error("[deleteUser] Failed to clear session cookies:", formatErrorForLog(e));
   }
 }

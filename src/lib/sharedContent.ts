@@ -1,3 +1,5 @@
+import { formatErrorForLog } from "./logError";
+
 /**
  * 共有されたテキストから書籍のタイトルっぽいものを抽出する
  * @param rawText 共有されたテキスト
@@ -62,9 +64,9 @@ export async function fetchSiteTitle(url: string): Promise<string | null> {
     return null;
   } catch (error: unknown) {
     if (error instanceof DOMException && error.name === "AbortError") {
-      console.error("[fetchSiteTitle] リクエストがタイムアウト", url);
+      console.error("[fetchSiteTitle] リクエストがタイムアウト:", formatErrorForLog(error));
     } else {
-      console.error("[fetchSiteTitle] サイトタイトルの取得に失敗", url, error);
+      console.error("[fetchSiteTitle] サイトタイトルの取得に失敗:", formatErrorForLog(error));
     }
 
     return null;

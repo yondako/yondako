@@ -18,7 +18,7 @@ export default function BookThumbnail({ className, thumbnailUrl }: Props) {
     return (
       <Wrapper className={className}>
         {/* biome-ignore lint/performance/noImgElement: 外部URLの画像なのでNext.jsのImageコンポーネントを使用できない */}
-        <img className={imageBgStyle} src={thumbnailUrl} alt="" />
+        <img className={imageBgStyle} src={thumbnailUrl} alt="" referrerPolicy="no-referrer" />
       </Wrapper>
     );
   }

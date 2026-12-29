@@ -93,7 +93,6 @@ export function parseOpenSearchXml(xml: string): BookDetailWithoutId[] {
 
     // NDL書誌ID と ISBN がない場合は一意のIDが存在しないためスキップ
     if (!ndlBibId && !isbn) {
-      console.warn(`ndlBibId と ISBN がありません: ${item.title}`);
       continue;
     }
 

@@ -26,14 +26,7 @@ export function proxy(request: NextRequest) {
   const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
 
   const cspList = {
-    "script-src": [
-      "'self'",
-      `'nonce-${nonce}'`,
-      site.url,
-      process.env.NEXT_PUBLIC_UMAMI_SCRIPT_URL,
-      isDev && "'unsafe-eval'",
-      isDev && "'unsafe-inline'",
-    ],
+    "script-src": ["'self'", `'nonce-${nonce}'`, site.url, isDev && "'unsafe-eval'", isDev && "'unsafe-inline'"],
     "font-src": ["'self'"],
     "object-src": ["https://ndlsearch.ndl.go.jp"],
     "base-uri": ["'none'"],

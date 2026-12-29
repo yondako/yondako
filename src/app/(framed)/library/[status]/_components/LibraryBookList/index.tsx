@@ -6,6 +6,7 @@ import Pagination from "@/components/Pagination";
 import SayTako from "@/components/SayTako";
 import { LIBRARY_MESSAGE, LIBRARY_MESSAGE_NONE } from "@/constants/library-message";
 import { type UseLibraryBooksOptions, useLibraryBooks, useLibraryCleanup } from "@/hooks/useLibraryBooks";
+import { formatErrorForLog } from "@/lib/logError";
 import Filter from "./Filter";
 import LibraryBookListSkeleton from "./Skeleton";
 
@@ -33,13 +34,13 @@ export function LibraryBookList({ status, page, order, titleKeyword }: Props) {
   }
 
   if (error || !data) {
-    console.error("Failed to fetch library books:", error);
+    console.error("[LibraryBookList] Failed to fetch library books:", formatErrorForLog(error));
 
     return (
       <div className="flex h-full items-center justify-center">
         <MessageTako
           title="ライブラリの取得に失敗しました"
-          decoration={<span className="-right-8 absolute top-8 text-3xl">💦</span>}
+          decoration={<span className="absolute top-8 -right-8 text-3xl">💦</span>}
         >
           <p className="mt-1 text-secondary-foreground">ページを再読み込みしてください</p>
         </MessageTako>
